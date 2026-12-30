@@ -4,11 +4,10 @@ import json
 import discord
 import websockets
 
-# Токен берется из настроек секретов облака (переменная DISCORD_TOKEN), в коде его нет
 TOKEN = os.environ.get("DISCORD_TOKEN", "")
 PORT = int(os.environ.get("PORT", 8080))
 
-# Таблица транслитерации, чтобы в Minecraft не было кракозябр вместо русских букв
+# Прямая транслитерация (Discord -> Minecraft)
 TRANSLIT_MAP = {
     'а': 'a', 'б': 'b', 'в': 'v', 'г': 'g', 'д': 'd', 'е': 'e', 'ё': 'yo',
     'ж': 'zh', 'з': 'z', 'и': 'i', 'й': 'y', 'к': 'k', 'л': 'l', 'м': 'm',
@@ -22,8 +21,50 @@ TRANSLIT_MAP = {
     'Ъ': '', 'Ы': 'Y', 'Ь': '', 'Э': 'E', 'Ю': 'Yu', 'Я': 'Ya'
 }
 
+# Обратная транслитерация (Minecraft транслит -> Русский текст в Discord)
+# Сначала идут длинные сочетания букв, затем одиночные
+REVERSE_RULES = [
+    ('shch', 'щ'), ('Shch', 'Щ'), ('SHCH', 'Щ'),
+    ('yo', 'ё'), ('Yo', 'Ё'), ('YO', 'Ё'),
+    ('zh', 'ж'), ('Zh', 'Ж'), ('ZH', 'Ж'),
+    ('kh', 'х'), ('Kh', 'Х'), ('KH', 'Х'),
+    ('ts', 'ц'), ('Ts', 'Ц'), ('TS', 'Ц'),
+    ('ch', 'ч'), ('Ch', 'Ч'), ('CH', 'Ч'),
+    ('sh', 'ш'), ('Sh', 'Ш'), ('SH', 'Ш'),
+    ('yu', 'ю'), ('Yu', 'Ю'), ('YU', 'Ю'),
+    ('ya', 'я'), ('Ya', 'Я'), ('YA', 'Я'),
+    ('a', 'а'), ('b', 'б'), ('v', 'в'), ('g', 'г'), ('d', 'д'), ('e', 'е'),
+    ('z', 'з'), ('i', 'и'), ('y', 'й'), ('k', 'к'), ('l', 'л'), ('m', 'м'),
+    ('n', 'н'), ('o', 'о'), ('p', 'п'), ('r', 'р'), ('s', 'с'), ('t', 'т'),
+    ('u', 'у'), ('f', 'ф'), ('c', 'ц'), ('w', 'в'), ('x', 'кс'), ('q', 'к'),
+    ('A', 'А'), ('B', 'Б'), ('V', 'В'), ('G', 'Г'), ('D', 'Д'), ('E', 'Е'),
+    ('Z', 'З'), ('I', 'И'), ('Y', 'Й'), ('K', 'К'), ('L', 'Л'), ('M', 'М'),
+    ('N', 'Н'), ('O', 'О'), ('P', 'П'), ('R', 'Р'), ('S', 'С'), ('T', 'Т'),
+    ('U', 'У'), ('F', 'Ф'), ('C', 'Ц'), ('W', 'В'), ('X', 'Кс'), ('Q', 'К'),
+    ("'", 'ь'), ('"', 'ъ')
+]
+
 def to_cc(text):
     return "".join(TRANSLIT_MAP.get(ch, ch) for ch in str(text))
+
+def to_russian(text):
+    text = str(text)
+    # Если сообщение начинается с "!en ", отправляем без перевода на русский
+    if text.startswith("!en "):
+        return text[4:]
+    
+    words = text.split(" ")
+    converted_words = []
+    for word in words:
+        # Не переводим ссылки и упоминания (@ник)
+        if word.startswith(("http://", "https://", "@", "#")):
+            converted_words.append(word)
+            continue
+        res = word
+        for lat, cyr in REVERSE_RULES:
+            res = res.replace(lat, cyr)
+        converted_words.append(res)
+    return " ".join(converted_words)
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -67,7 +108,6 @@ async def on_ready():
 
 @client.event
 async def on_message(message):
-    # Игнорируем сообщения самого бота и вебхуков (исключает дублирование)
     if message.author == client.user or message.webhook_id is not None:
         return
 
@@ -108,15 +148,17 @@ async def ws_handler(websocket):
 
             elif data["type"] == "send":
                 channel = client.get_channel(int(data["channel_id"]))
-                content = data.get("content", "").strip()
+                raw_content = data.get("content", "").strip()
                 username = data.get("username", "Minecraft").strip()
-                if channel and content:
+                if channel and raw_content:
+                    # Переводим транслит в кириллицу перед отправкой в Discord
+                    ru_content = to_russian(raw_content)
                     try:
                         wh = await get_or_create_webhook(channel)
                         avatar_url = f"https://minotar.net{username}/128.png"
-                        await wh.send(content=content, username=username, avatar_url=avatar_url)
+                        await wh.send(content=ru_content, username=username, avatar_url=avatar_url)
                     except Exception:
-                        await channel.send(f"**{username}:** {content}")
+                        await channel.send(f"**{username}:** {ru_content}")
     finally:
         connected_clients.remove(websocket)
 
