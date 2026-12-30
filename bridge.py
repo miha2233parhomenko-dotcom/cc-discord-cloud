@@ -3,11 +3,14 @@ import asyncio
 import json
 import discord
 import websockets
+from deep_translator import GoogleTranslator
 
 TOKEN = os.environ.get("DISCORD_TOKEN", "")
 PORT = int(os.environ.get("PORT", 8080))
 
-# Прямая транслитерация (Discord -> Minecraft)
+# Инициализируем переводчики (Авто -> Русский)
+translator_to_ru = GoogleTranslator(source='auto', target='ru')
+
 TRANSLIT_MAP = {
     'а': 'a', 'б': 'b', 'в': 'v', 'г': 'g', 'д': 'd', 'е': 'e', 'ё': 'yo',
     'ж': 'zh', 'з': 'z', 'и': 'i', 'й': 'y', 'к': 'k', 'л': 'l', 'м': 'm',
@@ -21,50 +24,20 @@ TRANSLIT_MAP = {
     'Ъ': '', 'Ы': 'Y', 'Ь': '', 'Э': 'E', 'Ю': 'Yu', 'Я': 'Ya'
 }
 
-# Обратная транслитерация (Minecraft транслит -> Русский текст в Discord)
-# Сначала идут длинные сочетания букв, затем одиночные
-REVERSE_RULES = [
-    ('shch', 'щ'), ('Shch', 'Щ'), ('SHCH', 'Щ'),
-    ('yo', 'ё'), ('Yo', 'Ё'), ('YO', 'Ё'),
-    ('zh', 'ж'), ('Zh', 'Ж'), ('ZH', 'Ж'),
-    ('kh', 'х'), ('Kh', 'Х'), ('KH', 'Х'),
-    ('ts', 'ц'), ('Ts', 'Ц'), ('TS', 'Ц'),
-    ('ch', 'ч'), ('Ch', 'Ч'), ('CH', 'Ч'),
-    ('sh', 'ш'), ('Sh', 'Ш'), ('SH', 'Ш'),
-    ('yu', 'ю'), ('Yu', 'Ю'), ('YU', 'Ю'),
-    ('ya', 'я'), ('Ya', 'Я'), ('YA', 'Я'),
-    ('a', 'а'), ('b', 'б'), ('v', 'в'), ('g', 'г'), ('d', 'д'), ('e', 'е'),
-    ('z', 'з'), ('i', 'и'), ('y', 'й'), ('k', 'к'), ('l', 'л'), ('m', 'м'),
-    ('n', 'н'), ('o', 'о'), ('p', 'п'), ('r', 'р'), ('s', 'с'), ('t', 'т'),
-    ('u', 'у'), ('f', 'ф'), ('c', 'ц'), ('w', 'в'), ('x', 'кс'), ('q', 'к'),
-    ('A', 'А'), ('B', 'Б'), ('V', 'В'), ('G', 'Г'), ('D', 'Д'), ('E', 'Е'),
-    ('Z', 'З'), ('I', 'И'), ('Y', 'Й'), ('K', 'К'), ('L', 'Л'), ('M', 'М'),
-    ('N', 'Н'), ('O', 'О'), ('P', 'П'), ('R', 'Р'), ('S', 'С'), ('T', 'Т'),
-    ('U', 'У'), ('F', 'Ф'), ('C', 'Ц'), ('W', 'В'), ('X', 'Кс'), ('Q', 'К'),
-    ("'", 'ь'), ('"', 'ъ')
-]
-
 def to_cc(text):
     return "".join(TRANSLIT_MAP.get(ch, ch) for ch in str(text))
 
-def to_russian(text):
-    text = str(text)
-    # Если сообщение начинается с "!en ", отправляем без перевода на русский
-    if text.startswith("!en "):
-        return text[4:]
-    
-    words = text.split(" ")
-    converted_words = []
-    for word in words:
-        # Не переводим ссылки и упоминания (@ник)
-        if word.startswith(("http://", "https://", "@", "#")):
-            converted_words.append(word)
-            continue
-        res = word
-        for lat, cyr in REVERSE_RULES:
-            res = res.replace(lat, cyr)
-        converted_words.append(res)
-    return " ".join(converted_words)
+def translate_text(text):
+    text = str(text).strip()
+    if not text or text.startswith(("http://", "https://")):
+        return text
+    # Если есть префикс "!raw ", отправляем оригинал без перевода
+    if text.startswith("!raw "):
+        return text[5:]
+    try:
+        return translator_to_ru.translate(text)
+    except Exception:
+        return text
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -114,6 +87,9 @@ async def on_message(message):
     content = message.content
     if not content and message.attachments:
         content = "[Attachment]"
+    else:
+        # Переводим входящее сообщение на русский (в асинхронном потоке, чтобы не тормозить бота)
+        content = await asyncio.to_thread(translate_text, content)
 
     await broadcast({
         "type": "new_message",
@@ -133,7 +109,7 @@ async def ws_handler(websocket):
                 channel = client.get_channel(int(data["channel_id"]))
                 if channel:
                     msgs = []
-                    async for m in channel.history(limit=25):
+                    async for m in channel.history(limit=20):
                         text = m.content or ("[Attachment]" if m.attachments else "")
                         msgs.append({
                             "author": to_cc(m.author.display_name),
@@ -151,14 +127,14 @@ async def ws_handler(websocket):
                 raw_content = data.get("content", "").strip()
                 username = data.get("username", "Minecraft").strip()
                 if channel and raw_content:
-                    # Переводим транслит в кириллицу перед отправкой в Discord
-                    ru_content = to_russian(raw_content)
+                    # Переводим английские слова из Minecraft на русский перед отправкой в Discord
+                    translated_content = await asyncio.to_thread(translate_text, raw_content)
                     try:
                         wh = await get_or_create_webhook(channel)
                         avatar_url = f"https://minotar.net{username}/128.png"
-                        await wh.send(content=ru_content, username=username, avatar_url=avatar_url)
+                        await wh.send(content=translated_content, username=username, avatar_url=avatar_url)
                     except Exception:
-                        await channel.send(f"**{username}:** {ru_content}")
+                        await channel.send(f"**{username}:** {translated_content}")
     finally:
         connected_clients.remove(websocket)
 
